@@ -11,6 +11,7 @@ import math
 import os
 import pathlib
 import shutil
+import tempfile
 import warnings
 import json
 import glob
@@ -237,6 +238,7 @@ class SUMMAWorkflow:
                     'start_date': str,           # Simulation start datetime
                     'end_date': str,             # Simulation end datetime
                     'verbose': bool,             # Enable verbose output
+                    'forcing_files': str,        # 'multiple' (default) or 'single'
                 }
 
         decisions : Dict[str, str], optional
@@ -389,6 +391,16 @@ class SUMMAWorkflow:
 
         # Registering fillna
         self.fillna = fillna
+
+        # Forcing file output mode: 'multiple' (default) or 'single'
+        self.forcing_files_mode = self.settings.get('forcing_files', 'multiple')
+        if not isinstance(self.forcing_files_mode, str) or \
+                self.forcing_files_mode.lower() not in ('single', 'multiple'):
+            raise ValueError(
+                "`settings['forcing_files']` must be either 'single' or "
+                "'multiple'."
+            )
+        self.forcing_files_mode = self.forcing_files_mode.lower()
 
         # Defining verbosity variable
         self.verbose = self.settings.get('verbose', False)
@@ -937,6 +949,193 @@ class SUMMAWorkflow:
         else:
             return
 
+    def _prepare_forcing_dataset(
+        self,
+        forcing_file: str,
+        forcing_tz: str,
+        target_tz: str,
+    ) -> xr.Dataset:
+        """Prepare a single forcing dataset for SUMMA output."""
+        # First read the forcing file, using Xarray
+        ds = xr.open_dataset(forcing_file)
+
+        # Change object's `time` encoding
+        ds.time.encoding = {}
+        ds.time.encoding = SUMMAWorkflow._specify_time_encodings(ds.time)
+
+        # Specify the `dt_init` or time-step period in seconds
+        if 'dt_init' not in self.auxillary.keys():
+            self.auxillary['dt_init'] = utils._freq_seconds(pd.infer_freq(ds.time))
+
+        # Rename variables
+        ds = ds.rename_vars(self.forcing_vars)
+        # Only select variables included in `self.forcing_vars`
+        ds = ds[[*self.forcing_vars.values()]]
+
+        # Change units
+        ds = SUMMAWorkflow._unit_change(
+            ds,
+            self.forcing_units,
+            self.forcing_to_units,
+            self._ureg)
+
+        # Assure the order of dimensions are similar to that of self.attrs
+        if hasattr(self, 'attrs'):
+            ds = ds.reindex(dims=self.attrs.dims)
+        else:
+            warnings.warn('Dimensions not sorted, run'
+                ' `init_attrs(...)` method first.')
+
+        # Change timezone and assing tz-naive datetime64[ns] timestamps
+        if target_tz not in ('local'):
+            ds = ds.assign_coords({
+               'time': ds.time.to_index().tz_localize(forcing_tz).tz_convert(target_tz).tz_localize(None)
+            })
+
+        # Rename the non-time spatial dimension to SUMMA's required `hru`
+        hru_dim = self.dims['hru']
+        dims_to_rename = {
+            dim: hru_dim for dim in ds.dims if dim not in ('time', hru_dim)
+        }
+        ds = ds.rename_dims(dims_to_rename)
+        # Also change the variable name of `dims_to_rename` if such a variable
+        # exists in the dataset
+        for old_dim, new_dim in dims_to_rename.items():
+            if old_dim in ds.variables:
+                ds = ds.rename_vars({old_dim: new_dim})
+
+        # Add the `hruId` variable required by SUMMA and align HRU ordering
+        # with the attributes file.
+        hru_ids = None
+        if hasattr(self, 'attrs') and 'hruId' in self.attrs:
+            hru_ids = np.asarray(self.attrs['hruId'].values)
+            attrs_hru_values = (
+                np.asarray(self.attrs[hru_dim].values)
+                if hru_dim in self.attrs.coords else hru_ids
+            )
+            if hru_dim in ds.coords:
+                ds_hru_values = np.asarray(ds[hru_dim].values)
+                if ds_hru_values.shape != attrs_hru_values.shape:
+                    raise ValueError(
+                        f"Number of HRUs in forcing file '{forcing_file}' "
+                        f"does not match attributes ({len(ds_hru_values)} vs "
+                        f"{len(attrs_hru_values)})."
+                    )
+                if not np.array_equal(ds_hru_values, attrs_hru_values):
+                    missing = np.setdiff1d(attrs_hru_values, ds_hru_values)
+                    if missing.size:
+                        raise ValueError(
+                            f"HRU(s) {missing.tolist()} in attributes are "
+                            f"missing from forcing file '{forcing_file}'."
+                        )
+                    ds = ds.sel({hru_dim: attrs_hru_values})
+            elif ds.sizes.get(hru_dim) != len(hru_ids):
+                raise ValueError(
+                    f"Number of HRUs in forcing file '{forcing_file}' does "
+                    f"not match attributes ({ds.sizes.get(hru_dim)} vs "
+                    f"{len(hru_ids)})."
+                )
+        elif hru_dim in ds.coords:
+            hru_ids = np.asarray(ds[hru_dim].values)
+        else:
+            hru_fid = self.topology_attrs.get('hru_fid')
+            if hru_fid is not None and getattr(self, 'hru', None) is not None \
+                    and len(self.hru) == ds.sizes[hru_dim]:
+                hru_ids = self.hru[hru_fid].to_numpy()
+            else:
+                raise ValueError(
+                    "Cannot determine `hruId` values for forcing file "
+                    f"'{forcing_file}'."
+                )
+
+        if hru_ids.ndim != 1 or len(hru_ids) != ds.sizes[hru_dim]:
+            raise ValueError(
+                "Number of `hruId` values does not match the forcing file "
+                f"HRU dimension in '{forcing_file}'."
+            )
+        # `NETCDF4_CLASSIC` does not support int64, and SUMMA accepts int32
+        # `hruId` values.
+        hru_ids_i32 = hru_ids.astype(np.int32)
+        ds = ds.assign({'hruId': (hru_dim, hru_ids_i32)})
+        if hru_dim not in ds.coords:
+            ds = ds.assign_coords({hru_dim: hru_ids_i32})
+
+        # Updating local attributes
+        # Assign attributes to each variable
+        for var_name, attrs in forcing_local_attrs_default.items():
+            if var_name in ds:
+                ds[var_name].attrs.update(attrs)
+        # If `local` in self._forcing_attrs, update local attributes
+        if 'local' in self._forcing_attrs:
+            for var_name, attrs in self._forcing_attrs['local'].items():
+                if var_name in ds:
+                    ds[var_name].attrs.update(attrs)
+                else:
+                    warnings.warn(f"Variable `{var_name}` not found in "
+                        "forcing dataset; skipping local attributes "
+                        "update.")
+
+        # Updating global attributes
+        ds = ds.assign_attrs(forcing_global_attrs_default)
+        # If `global` in self._forcing_attrs, update global attributes
+        if 'global' in self._forcing_attrs:
+            ds.attrs.update(self._forcing_attrs['global'])
+
+        # Specify dt_step from the data
+        data_step = utils._freq_seconds(pd.infer_freq(ds.time))
+        # Add `data_step`
+        ds['data_step'] = float(data_step)
+
+        return ds
+
+    def _merge_forcing_files(
+        self,
+        input_files: Sequence[str],
+        output_file: str,
+        data_step: float,
+    ) -> None:
+        """Merge processed forcing files into a single file using CDO."""
+        if not input_files:
+            raise ValueError(
+                "Cannot merge forcing files: no processed forcing files were "
+                "produced."
+            )
+        try:
+            import cdo
+        except ImportError as err:
+            raise ImportError(
+                "The `cdo` Python package is required when "
+                "`settings['forcing_files']` is set to `'single'`."
+            ) from err
+        import netCDF4
+
+        if self.verbose:
+            logger.info(f"Merging {len(input_files)} forcing files into "
+                        f"{output_file} using CDO")
+
+        # Use a wildcard pattern to avoid hitting the shell argument-length
+        # limit when there are many forcing files (e.g., 5 years of daily or
+        # hourly files). Temporary files are stored in a dedicated directory
+        # with zero-padded names, so shell expansion preserves time order.
+        input_pattern = os.path.join(
+            os.path.dirname(input_files[0]),
+            '*.nc',
+        )
+        cdo_obj = cdo.Cdo()
+        cdo_obj.mergetime(
+            input=input_pattern,
+            output=output_file,
+            options='-f nc4c --no_history',
+        )
+
+        # CDO's mergetime drops scalar (non-time-dependent) variables such as
+        # `data_step`, which SUMMA requires in every forcing file. Re-add it
+        # directly with netCDF4.
+        with netCDF4.Dataset(output_file, 'r+') as ds:
+            if 'data_step' not in ds.variables:
+                ds.createVariable('data_step', 'f8', ())
+                ds.variables['data_step'][...] = float(data_step)
+
     def init_forcing(
         self,
         return_ds: bool = False,
@@ -944,12 +1143,13 @@ class SUMMAWorkflow:
         save_nc_path: Optional[PathLike | str] = None,
         save_list_path: Optional[PathLike | str] = None,
     ) -> Optional[xr.Dataset]:
-        """"Prepare forcing dataset for the SUMMA setup.
+        """Prepare forcing dataset for the SUMMA setup.
 
         The preparation involves:
             - Name changes and unit adjustments
             - Sorting (SUMMA-specific) NetCDF files as forcing inputs
             - Creating a text file listing all inputs
+            - Optionally merging all inputs into a single forcing file
 
         Parameters
         ----------
@@ -962,7 +1162,9 @@ class SUMMAWorkflow:
           following link (version 2025b):
             https://data.iana.org/time-zones/releases/tzdb-2025b.tar.lz
         - Only NetCDF files are supported as inputs.
- 
+        - When `settings['forcing_files'] == 'single'`, all processed forcing
+          files are merged into `SUMMA_forcing.nc` using CDO `mergetime`.
+
         """
         # Logging
         if self.verbose:
@@ -979,7 +1181,7 @@ class SUMMAWorkflow:
         if self._forcing_attrs['forcing_time_zone']:
             _forcing_tz = self._forcing_attrs['forcing_time_zone'].lower()
         else:
-            _forzing_tz = 'local'
+            _forcing_tz = 'local'
 
         if self._forcing_attrs['target_time_zone']:
             _target_tz = self._forcing_attrs['target_time_zone'].lower()
@@ -1005,102 +1207,77 @@ class SUMMAWorkflow:
             list_file.touch()
             list_file.write_text('')
 
-        # FIXME: Considering Dask/joblib/others for parallelization
-        for forcing in self._forcing:
-            # Extract filename
-            filename = os.path.basename(forcing)
+        single_file_mode = self.forcing_files_mode == 'single'
+        temp_dir = None
+        temp_files = []
+        data_step_value = None
+        if save and single_file_mode:
+            temp_dir = tempfile.TemporaryDirectory(prefix='summaflow_forcing_')
 
-            # log forcing files being processed
-            if self.verbose:
-                logger.info(f"Processing forcing file: {filename}")
+        try:
+            # FIXME: Considering Dask/joblib/others for parallelization
+            for forcing in self._forcing:
+                # Extract filename
+                filename = os.path.basename(forcing)
 
-            # First read the forcing file, using Xarray
-            ds = xr.open_dataset(forcing)
+                # log forcing files being processed
+                if self.verbose:
+                    logger.info(f"Processing forcing file: {filename}")
 
-            # Change object's `time` encoding
-            ds.time.encoding = {}
-            ds.time.encoding = SUMMAWorkflow._specify_time_encodings(ds.time)
-
-            # Specify the `dt_init` or time-step period in seconds
-            if 'dt_init' not in self.auxillary.keys():
-                self.auxillary['dt_init'] = utils._freq_seconds(pd.infer_freq(ds.time))
-
-            # Rename variables
-            ds = ds.rename_vars(self.forcing_vars)
-            # Only select variables included in `self.forcing_vars`
-            ds = ds[[*self.forcing_vars.values()]]
-
-            # Change units
-            ds = SUMMAWorkflow._unit_change(
-                ds,
-                self.forcing_units,
-                self.forcing_to_units,
-                self._ureg)
-
-            # Assure the order of dimensions are similar to that of self.attrs
-            if hasattr(self, 'attrs'):
-                ds = ds.reindex(dims=self.attrs.dims)
-            else:
-                warnings.warn('Dimensions not sorted, run'
-                    ' `init_attrs(...)` method first.')
-
-            # Change timezone and assing tz-naive datetime64[ns] timestamps
-            if target_tz not in ('local'):
-                ds = ds.assign_coords({
-                   'time': ds.time.to_index().tz_localize(forcing_tz).tz_convert(target_tz).tz_localize(None)
-                })
-            # Updating local attributes
-            # Assign attributes to each variable
-            for var_name, attrs in forcing_local_attrs_default.items():
-                if var_name in ds:
-                    ds[var_name].attrs.update(attrs)
-            # If `local` in self._forcing_attrs, update local attributes
-            if 'local' in self._forcing_attrs:
-                for var_name, attrs in self._forcing_attrs['local'].items():
-                    if var_name in ds:
-                        ds[var_name].attrs.update(attrs)
-                    else:
-                        warnings.warn(f"Variable `{var_name}` not found in "
-                            "forcing dataset; skipping local attributes "
-                            "update.")
-
-            # Updating global attributes
-            ds = ds.assign_attrs(forcing_global_attrs_default)
-            # If `global` in self._forcing_attrs, update global attributes
-            if 'global' in self._forcing_attrs:
-                ds.attrs.update(self._forcing_attrs['global'])
-
-            # Specify dt_step from the data
-            data_step = utils._freq_seconds(pd.infer_freq(ds.time))
-            # Add `data_step`
-            ds['data_step'] = float(data_step)
-
-            # Find the dimension other than 'time' and rename it to 'subbasin'
-            dims_to_rename = {dim: 'subbasin' for dim in ds.dims if dim != 'time'}
-            ds = ds.rename_dims(dims_to_rename)
-            # Also change the variable name of `dims_to_rename` if such a variable
-            # exists in the dataset
-            for old_dim, new_dim in dims_to_rename.items():
-                if old_dim in ds.variables:
-                    ds = ds.rename_vars({old_dim: new_dim})
-
-            # Saving if instructed
-            if save:
-                # Save files
-                self._save_ds(
-                    ds=ds,
-                    save=save,
-                    save_path=os.path.join(save_nc_path, filename),
-                    unlimited_dims=['time'],
-                    nc_format='NETCDF4_CLASSIC',
+                ds = self._prepare_forcing_dataset(
+                    forcing_file=forcing,
+                    forcing_tz=forcing_tz,
+                    target_tz=target_tz,
                 )
+                if data_step_value is None:
+                    data_step_value = float(ds['data_step'].values)
 
-                # Create a list of forcing files
+                # Saving if instructed
+                if save:
+                    if single_file_mode:
+                        temp_path = os.path.join(
+                            temp_dir.name,
+                            f"{len(temp_files):06d}.nc",
+                        )
+                        self._save_ds(
+                            ds=ds,
+                            save=save,
+                            save_path=temp_path,
+                            unlimited_dims=['time'],
+                            nc_format='NETCDF4_CLASSIC',
+                        )
+                        temp_files.append(temp_path)
+                    else:
+                        # Save files
+                        self._save_ds(
+                            ds=ds,
+                            save=save,
+                            save_path=os.path.join(save_nc_path, filename),
+                            unlimited_dims=['time'],
+                            nc_format='NETCDF4_CLASSIC',
+                        )
+
+                        # Create a list of forcing files
+                        with list_file.open('a', encoding='utf-8') as f:
+                            f.write(f'{filename}\n')
+
+                # Close the dataset
+                ds.close()
+
+            if save and single_file_mode:
+                os.makedirs(save_nc_path, exist_ok=True)
+                output_filename = 'SUMMA_forcing.nc'
+                output_path = os.path.join(save_nc_path, output_filename)
+                self._merge_forcing_files(
+                    temp_files,
+                    output_path,
+                    data_step=data_step_value,
+                )
                 with list_file.open('a', encoding='utf-8') as f:
-                    f.write(f'{filename}\n')
-
-            # Close the dataset
-            ds.close()
+                    f.write(f'{output_filename}\n')
+        finally:
+            if temp_dir is not None:
+                temp_dir.cleanup()
 
         # Warn user if files are not being saved
         if not save:
