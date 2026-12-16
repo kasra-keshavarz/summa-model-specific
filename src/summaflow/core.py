@@ -6,6 +6,7 @@ configuration interfaces
 """
 
 # Built-in libraries
+import copy
 import itertools
 import math
 import os
@@ -58,6 +59,7 @@ from ._default_dicts import (
     trial_params_local_attrs_default,
     trial_params_global_attrs_default,
     model_decisions_default,
+    model_decisions_spec,
 )
 from .geospatial import (
     GeoLayer,
@@ -78,6 +80,106 @@ FIDType: TypeAlias = Union[str, int, float]
 
 # Module-level logger
 logger = setup_logger(__name__, level=10)
+
+
+def _validate_model_decisions(
+    decisions: Dict[str, str],
+    base_decisions: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Validate user-provided model decisions and return effective decisions.
+
+    Validates decision names and option values against the SUMMA
+    v4.5.0-exp schema in ``model_decisions_spec`` and checks key
+    cross-decision compatibility rules enforced by SUMMA.
+    """
+    if not isinstance(decisions, dict):
+        raise ValueError(
+            "`decisions` must be a dictionary mapping decision names to "
+            "options."
+        )
+
+    invalid_names = [
+        key for key in decisions if key not in model_decisions_spec
+    ]
+    if invalid_names:
+        invalid_list = ', '.join(f"`{key}`" for key in invalid_names)
+        valid_list = ', '.join(f"`{key}`" for key in model_decisions_spec)
+        raise ValueError(
+            f"Invalid model decision name(s): {invalid_list}. "
+            f"Valid decisions are: {valid_list}."
+        )
+
+    for key, value in decisions.items():
+        allowed = model_decisions_spec[key]['options']
+        if not isinstance(value, str) or value not in allowed:
+            allowed_list = ', '.join(f"`{option}`" for option in allowed)
+            raise ValueError(
+                f"Invalid option `{value}` for model decision `{key}`. "
+                f"Valid options are: {allowed_list}."
+            )
+
+    effective = dict(
+        base_decisions
+        if base_decisions is not None
+        else model_decisions_default['models']
+    )
+    effective.update(decisions)
+
+    num_method = effective['num_method']
+    if num_method in ('kinsol', 'ida') and effective['fDerivMeth'] != 'analytic':
+        raise ValueError(
+            f"`fDerivMeth` must be `analytic` when `num_method` is "
+            f"`{num_method}`."
+        )
+
+    if effective['spatial_gw'] == 'singleBasin' and \
+            effective['groundwatr'] != 'bigBuckt':
+        raise ValueError(
+            "`spatial_gw` = `singleBasin` requires `groundwatr` = `bigBuckt`."
+        )
+
+    if effective['groundwatr'] == 'qTopmodl':
+        if effective['bcLowrSoiH'] != 'zeroFlux':
+            raise ValueError(
+                "`groundwatr` = `qTopmodl` requires `bcLowrSoiH` = "
+                "`zeroFlux`."
+            )
+        if effective['hc_profile'] != 'pow_prof':
+            raise ValueError(
+                "`groundwatr` = `qTopmodl` requires `hc_profile` = "
+                "`pow_prof`."
+            )
+
+    if effective['hc_profile'] == 'pow_prof' and \
+            effective['bcLowrSoiH'] == 'presHead':
+        raise ValueError(
+            "`hc_profile` = `pow_prof` cannot be used with `bcLowrSoiH` = "
+            "`presHead`."
+        )
+
+    hc_profile = effective['hc_profile']
+    inf_rate = effective['infRateMax']
+    if inf_rate == 'notPopulatedYet' and num_method != 'itertive':
+        raise ValueError(
+            "`infRateMax` = `notPopulatedYet` is only accepted by SUMMA when "
+            "`num_method` = `itertive`."
+        )
+    if hc_profile in ('pow_prof', 'exp_prof') and \
+            inf_rate not in ('topmodel_GA', 'noInfExc'):
+        raise ValueError(
+            f"`hc_profile` = `{hc_profile}` requires `infRateMax` to be "
+            "`topmodel_GA` or `noInfExc` "
+            f"(currently `{inf_rate}`)."
+        )
+    if hc_profile == 'constant' and inf_rate == 'topmodel_GA':
+        warnings.warn(
+            "SUMMA warns that `infRateMax` = `topmodel_GA` with "
+            "`hc_profile` = `constant` is deprecated; consider using "
+            "`GreenAmpt`.",
+            stacklevel=2,
+        )
+
+    return effective
 
 
 class SUMMAWorkflow:
@@ -241,10 +343,11 @@ class SUMMAWorkflow:
                 }
 
         decisions : Dict[str, str], optional
-            Model process decisions. The keys are SUMMA-accepted model options
-            and the corresponding values are available modelling decisions. If
-            a decision is not provided, default SUMMA values will be
-            consdiered.
+            Model process decisions. Keys are SUMMA v4.5.0-exp decision names
+            and values are the corresponding options. If a decision is not
+            provided, the v4.5.0-exp recommended default is used. Invalid
+            decision names or options raise ``ValueError`` in
+            :meth:`init_decisions`.
         fillna : Dict[str, Dict], optional
             Fill values for missing data.
 
@@ -1609,8 +1712,19 @@ class SUMMAWorkflow:
         return_dict: bool = False,
         save: bool = False,
         save_path: Optional[PathLike | str] = None,
-    ) -> Optional[pd.DataFrame]:
-        """Preparing modelDecisions.txt file for SUMMA setups."""
+    ) -> Optional[Dict[str, Any]]:
+        """Prepare SUMMA modelDecisions.txt file for SUMMA v4.5.0-exp setups.
+
+        All 44 SUMMA model decisions are included in the rendered file using
+        v4.5.0-exp recommended defaults unless overridden through the
+        ``decisions`` argument supplied to the workflow.
+
+        Raises
+        ------
+        ValueError
+            If a decision name or option is invalid, or if the combination of
+            decisions violates a SUMMA compatibility rule.
+        """
         if self.verbose:
             logger.info("Preparing model decisions")
         # Jinja2 template for model decisions
@@ -1620,25 +1734,36 @@ class SUMMAWorkflow:
         if self.verbose:
             logger.info("Populating default model decisions")
 
-        # Temporary decision dictionary
-        _decisions = model_decisions_default.copy()
+        # Deep copy so user overrides never mutate module-level defaults
+        _decisions = copy.deepcopy(model_decisions_default)
 
-        # If the decisions are provided, update the default ones
-        if self.decisions is not None:
-            for key, value in _decisions['models'].items():
-                if key in self.decisions:
-                    if self.decisions[key] != _decisions['models'][key]:
-                        # Logging
-                        if self.verbose:
-                            logger.info(f"    Modifying decision `{key}` with `{self.decisions[key]}`")
-                        # Exchange default decision with user-provided one
-                        _decisions['models'][key] = self.decisions[key]
+        # Accept either a plain mapping of decisions or a previously-rendered
+        # decision dictionary with `models`/`comments` keys (idempotent calls)
+        user_decisions = self.decisions
+        if isinstance(user_decisions, dict) and \
+                'models' in user_decisions and \
+                'comments' in user_decisions:
+            user_decisions = user_decisions['models']
 
-            for key in self.decisions.keys():
-                if key not in _decisions['models']:
-                    warnings.warn(f"Invalid key `{key}` in `decisions` dictionary. "
-                                   "Check the documentation for valid keys.")
+        # If the decisions are provided, validate and update the default ones
+        if user_decisions is not None:
+            validated_models = _validate_model_decisions(
+                decisions=user_decisions,
+                base_decisions=_decisions['models'],
+            )
+            for key, value in user_decisions.items():
+                if value != model_decisions_default['models'][key]:
+                    if self.verbose:
+                        logger.info(
+                            f"    Modifying decision `{key}` with `{value}`"
+                        )
+            _decisions['models'] = validated_models
         else:
+            # Validate default decision coupling rules
+            _validate_model_decisions(
+                decisions={},
+                base_decisions=_decisions['models'],
+            )
             # Logging
             if self.verbose:
                 logger.info("Using default model decisions as no user-provided ones")
@@ -1652,6 +1777,7 @@ class SUMMAWorkflow:
             logger.info("Rendering model decisions template")
         content = template.render(
             decisions_dict=self.decisions,
+            decision_specs=model_decisions_spec,
             version=__version__,
             models='models',
             comments='comments',
