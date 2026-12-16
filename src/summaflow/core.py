@@ -11,7 +11,6 @@ import math
 import os
 import pathlib
 import shutil
-import tempfile
 import warnings
 import json
 import glob
@@ -949,16 +948,29 @@ class SUMMAWorkflow:
         else:
             return
 
-    def _prepare_forcing_dataset(
+    def _prepare_forcing_file(
         self,
         forcing_file: str,
         forcing_tz: str,
         target_tz: str,
     ) -> xr.Dataset:
-        """Prepare a single forcing dataset for SUMMA output."""
-        # First read the forcing file, using Xarray
+        """Read and prepare a single forcing file for SUMMA output."""
         ds = xr.open_dataset(forcing_file)
+        return self._prepare_forcing_dataset(
+            ds=ds,
+            forcing_tz=forcing_tz,
+            target_tz=target_tz,
+            source=forcing_file,
+        )
 
+    def _prepare_forcing_dataset(
+        self,
+        ds: xr.Dataset,
+        forcing_tz: str,
+        target_tz: str,
+        source: str = 'forcing dataset',
+    ) -> xr.Dataset:
+        """Prepare an opened forcing dataset for SUMMA output."""
         # Change object's `time` encoding
         ds.time.encoding = {}
         ds.time.encoding = SUMMAWorkflow._specify_time_encodings(ds.time)
@@ -1017,7 +1029,7 @@ class SUMMAWorkflow:
                 ds_hru_values = np.asarray(ds[hru_dim].values)
                 if ds_hru_values.shape != attrs_hru_values.shape:
                     raise ValueError(
-                        f"Number of HRUs in forcing file '{forcing_file}' "
+                        f"Number of HRUs in forcing file '{source}' "
                         f"does not match attributes ({len(ds_hru_values)} vs "
                         f"{len(attrs_hru_values)})."
                     )
@@ -1026,12 +1038,12 @@ class SUMMAWorkflow:
                     if missing.size:
                         raise ValueError(
                             f"HRU(s) {missing.tolist()} in attributes are "
-                            f"missing from forcing file '{forcing_file}'."
+                            f"missing from forcing file '{source}'."
                         )
                     ds = ds.sel({hru_dim: attrs_hru_values})
             elif ds.sizes.get(hru_dim) != len(hru_ids):
                 raise ValueError(
-                    f"Number of HRUs in forcing file '{forcing_file}' does "
+                    f"Number of HRUs in forcing file '{source}' does "
                     f"not match attributes ({ds.sizes.get(hru_dim)} vs "
                     f"{len(hru_ids)})."
                 )
@@ -1045,13 +1057,13 @@ class SUMMAWorkflow:
             else:
                 raise ValueError(
                     "Cannot determine `hruId` values for forcing file "
-                    f"'{forcing_file}'."
+                    f"'{source}'."
                 )
 
         if hru_ids.ndim != 1 or len(hru_ids) != ds.sizes[hru_dim]:
             raise ValueError(
                 "Number of `hruId` values does not match the forcing file "
-                f"HRU dimension in '{forcing_file}'."
+                f"HRU dimension in '{source}'."
             )
         # `NETCDF4_CLASSIC` does not support int64, and SUMMA accepts int32
         # `hruId` values.
@@ -1091,14 +1103,11 @@ class SUMMAWorkflow:
     def _merge_forcing_files(
         self,
         input_files: Sequence[str],
-        output_file: str,
-        data_step: float,
-    ) -> None:
-        """Merge processed forcing files into a single file using CDO."""
+    ) -> xr.Dataset:
+        """Merge raw forcing files into a single dataset using CDO."""
         if not input_files:
             raise ValueError(
-                "Cannot merge forcing files: no processed forcing files were "
-                "produced."
+                "Cannot merge forcing files: no forcing files were provided."
             )
         try:
             import cdo
@@ -1107,34 +1116,43 @@ class SUMMAWorkflow:
                 "The `cdo` Python package is required when "
                 "`settings['forcing_files']` is set to `'single'`."
             ) from err
-        import netCDF4
+
+        # Use a wildcard pattern so shell expansion preserves chronological
+        # order and avoids exceeding argument-length limits for large forcing
+        # file lists. Require all files to live in one directory containing
+        # exactly the requested forcing files.
+        input_dirs = {
+            os.path.dirname(os.path.abspath(path)) for path in input_files
+        }
+        if len(input_dirs) != 1:
+            raise ValueError(
+                "Single forcing file mode requires all forcing files to be "
+                "in the same directory."
+            )
+        input_dir = input_dirs.pop()
+        input_pattern = os.path.join(input_dir, '*.nc*')
+        matched_files = sorted(
+            os.path.abspath(path) for path in glob.glob(input_pattern)
+        )
+        expected_files = sorted(os.path.abspath(path) for path in input_files)
+        if matched_files != expected_files:
+            raise ValueError(
+                "Single forcing file mode requires the forcing directory to "
+                "contain only the files listed in `forcing_data`. "
+                f"Expected {len(expected_files)} files, but pattern "
+                f"'{input_pattern}' matched {len(matched_files)} files."
+            )
 
         if self.verbose:
-            logger.info(f"Merging {len(input_files)} forcing files into "
-                        f"{output_file} using CDO")
+            logger.info(
+                f"Merging {len(input_files)} forcing files using CDO"
+            )
 
-        # Use a wildcard pattern to avoid hitting the shell argument-length
-        # limit when there are many forcing files (e.g., 5 years of daily or
-        # hourly files). Temporary files are stored in a dedicated directory
-        # with zero-padded names, so shell expansion preserves time order.
-        input_pattern = os.path.join(
-            os.path.dirname(input_files[0]),
-            '*.nc',
-        )
         cdo_obj = cdo.Cdo()
-        cdo_obj.mergetime(
+        return cdo_obj.mergetime(
             input=input_pattern,
-            output=output_file,
-            options='-f nc4c --no_history',
+            returnXArray=list(self.forcing_vars.keys()),
         )
-
-        # CDO's mergetime drops scalar (non-time-dependent) variables such as
-        # `data_step`, which SUMMA requires in every forcing file. Re-add it
-        # directly with netCDF4.
-        with netCDF4.Dataset(output_file, 'r+') as ds:
-            if 'data_step' not in ds.variables:
-                ds.createVariable('data_step', 'f8', ())
-                ds.variables['data_step'][...] = float(data_step)
 
     def init_forcing(
         self,
@@ -1162,8 +1180,9 @@ class SUMMAWorkflow:
           following link (version 2025b):
             https://data.iana.org/time-zones/releases/tzdb-2025b.tar.lz
         - Only NetCDF files are supported as inputs.
-        - When `settings['forcing_files'] == 'single'`, all processed forcing
-          files are merged into `SUMMA_forcing.nc` using CDO `mergetime`.
+        - When `settings['forcing_files'] == 'single'`, raw forcing files are
+          merged into a single dataset using CDO `mergetime`, processed once,
+          and saved as `SUMMA_forcing.nc`.
 
         """
         # Logging
@@ -1208,13 +1227,33 @@ class SUMMAWorkflow:
             list_file.write_text('')
 
         single_file_mode = self.forcing_files_mode == 'single'
-        temp_dir = None
-        temp_files = []
-        data_step_value = None
-        if save and single_file_mode:
-            temp_dir = tempfile.TemporaryDirectory(prefix='summaflow_forcing_')
 
-        try:
+        if save and single_file_mode:
+            if self.verbose:
+                logger.info(
+                    f"Processing merged forcing dataset from "
+                    f"{len(self._forcing)} files"
+                )
+            merged_ds = self._merge_forcing_files(self._forcing)
+            ds = self._prepare_forcing_dataset(
+                ds=merged_ds,
+                forcing_tz=forcing_tz,
+                target_tz=target_tz,
+                source='merged forcing files',
+            )
+            output_filename = 'SUMMA_forcing.nc'
+            os.makedirs(save_nc_path, exist_ok=True)
+            self._save_ds(
+                ds=ds,
+                save=save,
+                save_path=os.path.join(save_nc_path, output_filename),
+                unlimited_dims=['time'],
+                nc_format='NETCDF4_CLASSIC',
+            )
+            ds.close()
+            with list_file.open('a', encoding='utf-8') as f:
+                f.write(f'{output_filename}\n')
+        else:
             # FIXME: Considering Dask/joblib/others for parallelization
             for forcing in self._forcing:
                 # Extract filename
@@ -1224,60 +1263,29 @@ class SUMMAWorkflow:
                 if self.verbose:
                     logger.info(f"Processing forcing file: {filename}")
 
-                ds = self._prepare_forcing_dataset(
+                ds = self._prepare_forcing_file(
                     forcing_file=forcing,
                     forcing_tz=forcing_tz,
                     target_tz=target_tz,
                 )
-                if data_step_value is None:
-                    data_step_value = float(ds['data_step'].values)
 
                 # Saving if instructed
                 if save:
-                    if single_file_mode:
-                        temp_path = os.path.join(
-                            temp_dir.name,
-                            f"{len(temp_files):06d}.nc",
-                        )
-                        self._save_ds(
-                            ds=ds,
-                            save=save,
-                            save_path=temp_path,
-                            unlimited_dims=['time'],
-                            nc_format='NETCDF4_CLASSIC',
-                        )
-                        temp_files.append(temp_path)
-                    else:
-                        # Save files
-                        self._save_ds(
-                            ds=ds,
-                            save=save,
-                            save_path=os.path.join(save_nc_path, filename),
-                            unlimited_dims=['time'],
-                            nc_format='NETCDF4_CLASSIC',
-                        )
+                    # Save files
+                    self._save_ds(
+                        ds=ds,
+                        save=save,
+                        save_path=os.path.join(save_nc_path, filename),
+                        unlimited_dims=['time'],
+                        nc_format='NETCDF4_CLASSIC',
+                    )
 
-                        # Create a list of forcing files
-                        with list_file.open('a', encoding='utf-8') as f:
-                            f.write(f'{filename}\n')
+                    # Create a list of forcing files
+                    with list_file.open('a', encoding='utf-8') as f:
+                        f.write(f'{filename}\n')
 
                 # Close the dataset
                 ds.close()
-
-            if save and single_file_mode:
-                os.makedirs(save_nc_path, exist_ok=True)
-                output_filename = 'SUMMA_forcing.nc'
-                output_path = os.path.join(save_nc_path, output_filename)
-                self._merge_forcing_files(
-                    temp_files,
-                    output_path,
-                    data_step=data_step_value,
-                )
-                with list_file.open('a', encoding='utf-8') as f:
-                    f.write(f'{output_filename}\n')
-        finally:
-            if temp_dir is not None:
-                temp_dir.cleanup()
 
         # Warn user if files are not being saved
         if not save:
